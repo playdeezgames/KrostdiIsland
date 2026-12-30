@@ -21,6 +21,7 @@ Player :: struct {
 	foods: [Color]i32,
 	food_order: [len(Color)]Color, // kinds in the order first owned; the eating screen lists them so
 	food_kinds: int,
+	parcel: Parcel,
 }
 
 Banner :: enum u8 { // writing over the island map, gone at the next key
@@ -39,6 +40,8 @@ Place_Kind :: enum u8 {
 	Shop_Sell,
 	Shop_Buy_Count,
 	Shop_Sell_Count,
+	Quest,
+	Thanks, // after an errand, with the offer of a bed
 }
 
 // What the arrow keys act on. Places stack: a town over the island, a shop over the town, a meal over anything.
@@ -47,6 +50,7 @@ Place :: struct {
 	column, row: int, // Island keeps its position in Player, Town in City
 	berry: Color, // the two count rooms
 	picked: u64, // the two count rooms: which of the 36 spots are boxed
+	pay: i32, // Thanks: what was just earned
 }
 
 Game :: struct {
@@ -104,6 +108,15 @@ pass_time :: proc(p: ^Player, minutes: i32) {
 	p.game += minutes
 }
 
+sleep :: proc(p: ^Player) {
+	p.hunger += p.awake / 3
+	p.awake = 0
+	if p.sleep_deprivation > 0 {
+		p.hunger += MEAL_MINUTES
+		p.sleep_deprivation -= 1
+	}
+}
+
 add_food :: proc(p: ^Player, berry: Color, count: i32) {
 	known := false
 	for kind in p.food_order[:p.food_kinds] {
@@ -114,6 +127,34 @@ add_food :: proc(p: ^Player, berry: Color, count: i32) {
 		p.food_kinds += 1
 	}
 	p.foods[berry] += count
+}
+
+Standing :: struct {
+	depth: int,
+	kind: Place_Kind,
+	atlas_column, atlas_row, column, row: int,
+}
+
+standing :: proc(g: ^Game) -> Standing {
+	p, place := &g.player, top_place(g)
+	column, row := place.column, place.row
+	#partial switch place.kind {
+	case .Island:
+		column, row = p.column, p.row
+	case .Town:
+		city := player_city(g)
+		column, row = city.column, city.row
+	}
+	return {g.depth, place.kind, p.atlas_column, p.atlas_row, column, row}
+}
+
+// One arrow key, for a player who may be holding it. False when holding should stop: after a bump, a berry
+// picked in a shop, a new place, or death. So a held key cannot walk through a screen that has just opened.
+press_held :: proc(g: ^Game, dx, dy: int) -> bool {
+	before := standing(g)
+	press(g, dx, dy)
+	after := standing(g)
+	return g.player.alive && after != before && after.depth == before.depth && after.kind == before.kind
 }
 
 // One arrow key.
@@ -133,6 +174,8 @@ press :: proc(g: ^Game, dx, dy: int) {
 		walk_eating(g, place, dx, dy)
 	case .Shop, .Shop_Buy, .Shop_Sell, .Shop_Buy_Count, .Shop_Sell_Count:
 		walk_shop(g, place, dx, dy)
+	case .Quest, .Thanks:
+		walk_quest(g, place, dx, dy)
 	}
 	if health(&g.player) < 0 {
 		g.player.alive = false
@@ -175,12 +218,7 @@ walk_island :: proc(g: ^Game, dx, dy: int) {
 			switch at.item {
 			case .None:
 			case .Tent:
-				p.hunger += p.awake / 3
-				p.awake = 0
-				if p.sleep_deprivation > 0 {
-					p.hunger += MEAL_MINUTES
-					p.sleep_deprivation -= 1
-				}
+				sleep(p)
 				push_place(g, {kind = .Camp, column = CENTER, row = CENTER})
 			case .Town:
 				push_place(g, {kind = .Town})
@@ -244,8 +282,12 @@ walk_town :: proc(g: ^Game, dx, dy: int) {
 	}
 	pass_time(&g.player, 1 if at.path else 2)
 	city.column, city.row = c, r
-	if at.item == .House && c == city.shop_column && r == city.shop_row {
-		push_place(g, {kind = .Shop, column = 1, row = 1})
+	if at.item == .House {
+		if c == city.shop_column && r == city.shop_row {
+			push_place(g, {kind = .Shop, column = 1, row = 1})
+		} else {
+			enter_house(g)
+		}
 	}
 }
 

@@ -3,9 +3,8 @@ package game
 // A save is a list of numbers: the island's seed, then everything that changes in play. Loading builds the
 // island again from the seed. Changing anything in world.odin therefore needs a new SAVE_VERSION.
 
-SAVE_VERSION :: 1
-SAVE_HEAD :: 5
-SAVE_MAX :: 2048
+SAVE_VERSION :: 2 // 1 had no quests; it still loads
+SAVE_MAX :: 4096
 
 Save :: [SAVE_MAX]i32
 
@@ -66,7 +65,11 @@ save_game :: proc(g: ^Game, data: ^Save) -> int {
 		put(&s, int(place.berry))
 		put(&s, int(u32(place.picked & 0x3FFFF)))
 		put(&s, int(u32(place.picked >> 18)))
+		put(&s, place.pay)
 	}
+	put(&s, int(p.parcel.carried))
+	put(&s, p.parcel.city)
+	put(&s, p.parcel.house)
 	for &column in g.atlas {
 		for &screen in column {
 			for &cells in screen.cells {
@@ -86,6 +89,10 @@ save_game :: proc(g: ^Game, data: ^Save) -> int {
 			put(&s, city.supply[berry])
 			put(&s, city.demand[berry])
 		}
+		for house in city.houses[:city.house_count] {
+			put(&s, house.done)
+			put(&s, house.ready_at)
+		}
 	}
 	return s.at
 }
@@ -94,7 +101,7 @@ save_game :: proc(g: ^Game, data: ^Save) -> int {
 load_game :: proc(g: ^Game, data: ^Save, count: int) -> bool {
 	BIG :: 100_000_000
 	s := Cursor{data = data, count = min(count, SAVE_MAX)}
-	take(&s, SAVE_VERSION, SAVE_VERSION)
+	version := take(&s, 1, SAVE_VERSION)
 	seed_low, seed_high := take(&s, 0, 0xFFFF), take(&s, 0, 0xFFFF)
 	rng_low, rng_high := take(&s, 0, 0xFFFF), take(&s, 0, 0xFFFF)
 	if s.bad {
@@ -134,9 +141,17 @@ load_game :: proc(g: ^Game, data: ^Save, count: int) -> bool {
 		place.berry = Color(take(&s, 0, len(Color) - 1))
 		low, high := take(&s, 0, 0x3FFFF), take(&s, 0, 0x3FFFF)
 		place.picked = u64(high) << 18 | u64(low)
+		if version >= 2 {
+			place.pay = i32(take(&s, 0, BIG))
+		}
 		if (i == 0) != (place.kind == .Island) {
 			return false
 		}
+	}
+	if version >= 2 {
+		p.parcel.carried = take(&s, 0, 1) == 1
+		p.parcel.city = take(&s, 0, g.city_count - 1)
+		p.parcel.house = take(&s, 0, len(City{}.houses) - 1)
 	}
 	for &column in g.atlas {
 		for &screen in column {
@@ -159,14 +174,34 @@ load_game :: proc(g: ^Game, data: ^Save, count: int) -> bool {
 			city.supply[berry] = i32(take(&s, 1, 1_000_000))
 			city.demand[berry] = i32(take(&s, 1, 1_000_000))
 		}
+		if version >= 2 {
+			for &house in city.houses[:city.house_count] {
+				house.done = i32(take(&s, 0, BIG))
+				house.ready_at = i32(take(&s, 0, BIG))
+			}
+		}
 	}
 	if s.bad || s.at != s.count || player_land(g).terrain == .Water || health(p) < 0 {
 		return false
 	}
 	// Towns and shops need a town here, and the writing needs its name.
 	needs_town := g.banner == .Town_Name
+	needs_house := false
 	for place in g.places[:g.depth] {
 		needs_town |= place.kind == .Town || place.kind >= .Shop
+		needs_house |= place.kind == .Quest || place.kind == .Thanks
 	}
-	return !needs_town || player_city(g) != nil
+	city := player_city(g)
+	if needs_town && city == nil || needs_house && house_here(city) < 0 {
+		return false
+	}
+	// A parcel must come from a house that sends one.
+	parcel := p.parcel
+	if parcel.carried {
+		if parcel.house >= g.cities[parcel.city].house_count {
+			return false
+		}
+		return quest_of(g, parcel.city, parcel.house).kind == .Parcel
+	}
+	return true
 }

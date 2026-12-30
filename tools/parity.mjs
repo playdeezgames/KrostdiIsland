@@ -1,6 +1,7 @@
 // Plays the original JavaScript and the built wasm side by side: the same random numbers, the same keys,
 // and every frame compared pixel for pixel. A bot steers towards bushes, towns, shops and the tent, with
-// some random keys, so every screen is visited. Needs tools/build.sh first.
+// some random keys, so every screen is visited, except the quest houses: the original has nothing in them,
+// so the bot stays outside. Needs tools/build.sh first.
 // Usage: node tools/parity.mjs [islands] [keys per island] [first seed]
 import fs from "node:fs";
 import path from "node:path";
@@ -138,7 +139,24 @@ const seen = { meals: 0, "towns entered": 0, "shops entered": 0, camps: 0, "slee
 const note = (what) => { seen[what] = (seen[what] || 0) + 1; };
 let aim = null;
 
+// Whether a key would walk into a house that is not the shop.
+function entersQuest(key) {
+	const city = old.controllers[0].city;
+	if (!city) return false;
+	const [, dx, dy] = DIRECTIONS.find((d) => d[0] === key);
+	const at = city.map.columns[city.playerX + dx]?.rows[city.playerY + dy];
+	return at !== undefined && at.item.endsWith("house") && !at.shop;
+}
+
 function chooseKey() {
+	for (;;) {
+		const key = nextKey();
+		if (!entersQuest(key)) return key;
+		old.controllers[0].goal = undefined;
+	}
+}
+
+function nextKey() {
 	if (Math.random() < 0.08) return pick(DIRECTIONS)[0];
 	const top = old.controllers[0];
 	let key = null;

@@ -24,10 +24,11 @@ platform_new_game :: proc "c" (seed: u32) {
 	game.init_game(&island, seed)
 }
 
+// One step. Returns 1 if a held direction may go on walking.
 @(export)
-platform_press :: proc "c" (dx, dy: i32) {
+platform_press :: proc "c" (dx, dy: i32) -> i32 {
 	context = runtime.default_context()
-	game.press(&island, int(dx), int(dy))
+	return i32(game.press_held(&island, int(dx), int(dy)))
 }
 
 @(export)

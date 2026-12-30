@@ -17,7 +17,7 @@
 </style>
 </head>
 <body>
-<canvas id="screen" width="160" height="120" role="img" aria-label="Krostdi Island. Move with the arrow keys."></canvas>
+<canvas id="screen" width="160" height="120" role="img" aria-label="Krostdi Island. Move with the arrow keys or a gamepad."></canvas>
 <button id="restart">Restart</button>
 <footer>
 	Krostdi Island by TheGrumpyGameDev, 2014. Port made with AI: code by Claude Code at the author's direction.<span class="ll-only" hidden> Feedback by LootLocker.</span><br>
@@ -84,20 +84,75 @@ if (feedback) {
 		save();
 	}
 
-	// Held keys repeat at the browser's own rate, as in the original.
-	const KEYS = { ArrowLeft: [-1, 0], ArrowRight: [1, 0], ArrowUp: [0, -1], ArrowDown: [0, 1] };
-	window.addEventListener("keydown", (e) => {
-		if (!(e.key in KEYS) || document.querySelector("dialog[open]") || !ex.platform_alive()) return;
-		e.preventDefault();
-		ex.platform_press(...KEYS[e.key]);
+	// Keys, d-pad and left stick all give one held direction. It steps at once, then walks after a pause.
+	// The game says when a held direction should stop; it then has to be let go and pressed again.
+	const FIRST_PAUSE = 250, STEP_PAUSE = 100; // milliseconds
+	const KEYS = { ArrowLeft: "left", ArrowRight: "right", ArrowUp: "up", ArrowDown: "down" };
+	const STEPS = { left: [-1, 0], right: [1, 0], up: [0, -1], down: [0, 1] };
+	const heldKeys = []; // the newest last, and that one counts
+	let direction = null, walking = false, nextStep = 0;
+
+	function take(next) {
+		const now = performance.now(), fresh = next !== direction;
+		direction = next;
+		if (!direction || !ex.platform_alive() || !(fresh || walking && now >= nextStep)) return;
+		walking = ex.platform_press(...STEPS[direction]) === 1;
+		nextStep = now + (fresh ? FIRST_PAUSE : STEP_PAUSE);
 		draw();
 		save();
+	}
+	function readPads() {
+		const pads = Array.from(navigator.getGamepads ? navigator.getGamepads() : [])
+			.filter((pad) => pad && pad.connected && pad.mapping === "standard");
+		let way = null, button = false;
+		for (const pad of pads) {
+			const down = (i) => pad.buttons[i] && pad.buttons[i].pressed;
+			const [x, y] = pad.axes;
+			button = button || down(0) || down(9);
+			way = way || (down(12) ? "up" : down(13) ? "down" : down(14) ? "left" : down(15) ? "right" : null);
+			if (!way && Math.max(Math.abs(x), Math.abs(y)) > 0.5) {
+				way = Math.abs(x) > Math.abs(y) ? (x < 0 ? "left" : "right") : (y < 0 ? "up" : "down");
+			}
+		}
+		return { way, button };
+	}
+	let padWay = null, padButton = false;
+	const wanted = () => heldKeys.at(-1) || padWay;
+	function frame() {
+		const pad = readPads();
+		padWay = pad.way;
+		// A or Start begins a new island, but only once dead, so it cannot throw a living one away.
+		if (pad.button && !padButton && !ex.platform_alive()) startAgain();
+		padButton = pad.button;
+		take(wanted());
+		requestAnimationFrame(frame);
+	}
+	function letGo(way) {
+		const at = heldKeys.indexOf(way);
+		if (at >= 0) heldKeys.splice(at, 1);
+	}
+	window.addEventListener("keydown", (e) => {
+		const way = KEYS[e.key];
+		if (!way || e.ctrlKey || e.altKey || e.metaKey || document.querySelector("dialog[open]")) return;
+		e.preventDefault();
+		if (e.repeat) return;
+		letGo(way);
+		heldKeys.push(way);
+		take(way); // not left to the next frame, so a quick tap is never missed
 	});
+	window.addEventListener("keyup", (e) => {
+		if (!KEYS[e.key]) return;
+		letGo(KEYS[e.key]);
+		take(wanted());
+	});
+	window.addEventListener("blur", () => { heldKeys.length = 0; });
+	function startAgain() { newGame(); draw(); }
 	const restart = document.getElementById("restart");
-	restart.addEventListener("click", () => { newGame(); draw(); restart.blur(); });
+	restart.addEventListener("click", () => { startAgain(); restart.blur(); });
 
 	if (!load()) newGame();
 	draw();
+	requestAnimationFrame(frame);
 })();
 </script>
 </body>

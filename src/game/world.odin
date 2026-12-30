@@ -74,17 +74,20 @@ City :: struct {
 	name: i32, // index into city_names
 	color: Color,
 	gate: u8, // the direction flag of the road
+	atlas_column, atlas_row: int,
 	column, row: int, // where the player stands, or last stood
 	cells: [MAP_SIZE][MAP_SIZE]Town_Cell,
 	shop_column, shop_row: int,
 	supply, demand: [Color]i32,
+	houses: [8]Quest_House, // every house but the shop
+	house_count: int,
 }
 
 // ---- Random numbers: mulberry32, simple enough to repeat in the parity test's JavaScript ----
 
-next_random :: proc(g: ^Game) -> u32 {
-	g.rng += 0x6D2B79F5
-	t := g.rng
+mulberry32 :: proc(state: ^u32) -> u32 {
+	state^ += 0x6D2B79F5
+	t := state^
 	t = (t ~ (t >> 15)) * (t | 1)
 	t ~= t + (t ~ (t >> 7)) * (t | 61)
 	return t ~ (t >> 14)
@@ -92,7 +95,7 @@ next_random :: proc(g: ^Game) -> u32 {
 
 // lo to hi, both included. Always uses one random number.
 random_range :: proc(g: ^Game, lo, hi: int) -> int {
-	return lo + int((u64(next_random(g)) * u64(hi - lo + 1)) >> 32)
+	return lo + int((u64(mulberry32(&g.rng)) * u64(hi - lo + 1)) >> 32)
 }
 
 // ---- Mazes ----
@@ -309,7 +312,18 @@ build_city :: proc(g: ^Game, city: ^City, name: i32, color: Color, gate: u8) {
 		}
 	}
 
-	shop := houses[random_range(g, 0, house_count - 1)]
+	shop_index := random_range(g, 0, house_count - 1)
+	shop := houses[shop_index]
+	for house, i in houses[:house_count] {
+		if i != shop_index {
+			city.houses[city.house_count] = {
+				column = house.column,
+				row = house.row,
+				color = city.cells[house.column][house.row].color,
+			}
+			city.house_count += 1
+		}
+	}
 	city.shop_column, city.shop_row = shop.column, shop.row
 	city.cells[shop.sign_column][shop.sign_row].effect = .Berry_Shop
 	city.supply = STARTING_STOCK
@@ -414,6 +428,8 @@ init_game :: proc(g: ^Game, seed: u32) {
 			center.item, center.color = .Town, color
 			index := random_range(g, 0, names_left - 1)
 			build_city(g, &g.cities[g.city_count], names[index], color, doors)
+			g.cities[g.city_count].atlas_column = c
+			g.cities[g.city_count].atlas_row = r
 			names_left -= 1
 			names[index] = names[names_left]
 			screen.city = i32(g.city_count)
