@@ -8,4 +8,6 @@ Krostdi Island: a 2014 JavaScript game ported to Odin (`js_wasm32`). The author'
 - `tools/test.sh [islands] [keys]` runs everything (under two minutes, on eight cores).
 - The port draws random numbers in the original's order; `parity.mjs` depends on it. A save stores only the seed and what changed, so any change to `world.odin`, or to `quest_of` and its tables, needs a new `SAVE_VERSION`. Quests have their own random numbers and must never use `Game.rng`. The parity bot stays out of houses and shops, and compares the play area for the first week only.
 - `tools/sim` plays whole lives with simulated players; use it to measure any change to the balance (see its first lines).
-- Do not push, make the repo public, enable Pages or ship without the author's word.
+- itch.io: booked for February 21, 2027 (Coxswain 120). The author approved the page text, devlog and cover on December 31, 2026; ask before changing them. `tools/make_shots.sh` redraws the screenshots with the game's own code.
+- `original/` is not dead code: the parity test, the sprite packer and the cover script read it. It is not in the upload.
+- The repo is public and on Pages (`docs/`, made by `tools/pages.sh`). Do not push or ship without the author's word.
