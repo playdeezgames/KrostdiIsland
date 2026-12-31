@@ -86,7 +86,7 @@ write :: proc(f: ^Frame, column, row: int, text: string, color: Color, inverted 
 	}
 }
 
-draw_game :: proc(f: ^Frame, g: ^Game) {
+draw_game :: proc(f: ^Frame, g: ^Game, best: i32 = 0) {
 	place := top_place(g)
 	switch place.kind {
 	case .Island:
@@ -102,8 +102,42 @@ draw_game :: proc(f: ^Frame, g: ^Game) {
 	case .Quest, .Thanks:
 		draw_quest(f, g, place)
 	}
-	draw_stats(f, &g.player)
-	draw_parcel(f, g)
+	if !g.player.alive {
+		draw_death(f, g, best)
+	} else if g.warning != .None {
+		row := 11 if standing(g).row < CENTER else 3 // away from the player
+		draw_notice(f, row, warning_words[g.warning], .Crimson)
+	}
+	draw_stats(f, g)
+}
+
+@(rodata)
+warning_words := [Warning]string{.None = "", .Hungry = "Hungry!", .No_Sleep = "No sleep!"}
+
+// One line in a box across the middle of the play area.
+draw_notice :: proc(f: ^Frame, row: int, text: string, ink: Color) {
+	WIDTH :: 11
+	for i in 0 ..< WIDTH {
+		write(f, 2 + i, row, " ", ink, true)
+	}
+	write(f, 2 + (WIDTH - len(text)) / 2, row, text, ink, true)
+}
+
+// best is the record for this start, this life included.
+draw_death :: proc(f: ^Frame, g: ^Game, best: i32) {
+	buffer: [32]u8
+	p := &g.player
+	cause := g.warning
+	if p.starvation != p.sleep_deprivation {
+		cause = .Hungry if p.starvation > p.sleep_deprivation else .No_Sleep
+	}
+	days := days_survived(p)
+	draw_notice(f, 4, "", .Crimson)
+	draw_notice(f, 5, "Dead!", .Crimson)
+	draw_notice(f, 6, warning_words[cause], .Crimson)
+	draw_notice(f, 7, fmt.bprintf(buffer[:], "%d day%s", days, "" if days == 1 else "s"), .Silver)
+	draw_notice(f, 8, fmt.bprintf(buffer[:], "Best %d", max(best, days)), .Silver)
+	draw_notice(f, 9, "", .Silver)
 }
 
 draw_island :: proc(f: ^Frame, g: ^Game) {
@@ -194,7 +228,12 @@ draw_room :: proc(f: ^Frame, color: Color) {
 draw_eating :: proc(f: ^Frame, g: ^Game, place: ^Place) {
 	draw_room(f, .Crimson)
 	write(f, 1, 1, "Time to eat", .Silver)
-	write(f, 1, MAP_SIZE - 2, "Nothing", .Silver)
+	write(f, 1, MAP_SIZE - 2, "Nothing" if place.fed == 0 else "Stop", .Silver)
+	if size := meal_size(&g.player); size > 1 { // the food still needed
+		buffer: [16]u8
+		text := fmt.bprintf(buffer[:], "Eat %d", size - place.fed)
+		write(f, MAP_SIZE - 1 - len(text), MAP_SIZE - 2, text, .Silver)
+	}
 	write(f, 0, MAP_SIZE - 2, ARROW_LEFT, .Copper)
 	for c in 0 ..< MAP_SIZE {
 		for r in 0 ..< MAP_SIZE {
@@ -211,45 +250,59 @@ draw_shop :: proc(f: ^Frame, g: ^Game, place: ^Place) {
 	color := player_city(g).color
 	ink := opposite[color]
 	draw_room(f, color)
-	write(f, 2, 0, "Berry Shop", color, true)
-	switch place.kind {
+	buffer: [16]u8
+	#partial switch place.kind {
 	case .Shop:
-		write(f, 5, LAST - 1, "Leave", ink)
-		write(f, CENTER, LAST, ARROW_DOWN, ink)
-		if shop_can_buy(g) {
-			write(f, 1, CENTER, "Buy", ink)
-			write(f, 0, CENTER, ARROW_LEFT, ink)
+		write(f, 2, 0, "Berry Shop", color, true)
+		write(f, 1, 1, "Buy", ink)
+		write(f, LAST - 4, 1, "Sell", ink)
+		write(f, 1, 2, "Bed", ink)
+		write(f, 5, 2, fmt.bprintf(buffer[:], "$%d", BED_PRICE), .Gold)
+		write(f, LAST - 5, 2, "Leave", ink)
+		for r in 1 ..= 2 {
+			if shop_door(g, place, 0, r) {
+				write(f, 0, r, ARROW_LEFT, ink)
+			}
+			if shop_door(g, place, LAST, r) {
+				write(f, LAST, r, ARROW_RIGHT, ink)
+			}
 		}
-		if shop_can_sell(g) {
-			write(f, MAP_SIZE - 5, CENTER, "Sell", ink)
-			write(f, LAST, CENTER, ARROW_RIGHT, ink)
+		// What the next berry of each kind costs and fetches.
+		city := player_city(g)
+		write(f, 5, 4, "Buy", ink)
+		write(f, 9, 4, "Sell", ink)
+		for berry in Color {
+			row := 5 + int(berry)
+			draw_sprite(f, BERRIES + int(berry), 2, row)
+			price := fmt.bprintf(buffer[:], "%d", min(buy_price(city, berry, 1), 9999))
+			write(f, 8 - len(price), row, price, .Gold)
+			price = fmt.bprintf(buffer[:], "%d", min(sell_price(city, berry, 1), 9999))
+			write(f, 13 - len(price), row, price, .Gold)
 		}
 	case .Shop_Buy, .Shop_Sell:
-		write(f, 4, 1, "Which?", ink)
-		write(f, 1, LAST - 1, "Cancel", ink)
-		write(f, 0, LAST - 1, ARROW_LEFT, ink)
+		write(f, 4, 0, "Which?", color, true)
+		write(f, 1, 1, "Cancel", ink)
+		write(f, 0, 2, ARROW_LEFT, ink)
 	case .Shop_Buy_Count, .Shop_Sell_Count:
-		write(f, 3, 1, "How Many?", ink)
-		write(f, 1, LAST - 1, "None", ink)
-		write(f, 0, LAST - 1, ARROW_LEFT, ink)
-		if place.kind == .Shop_Buy_Count {
-			write(f, MAP_SIZE - 4, LAST - 1, "Buy", ink)
-		} else {
-			write(f, MAP_SIZE - 5, LAST - 1, "Sell", ink)
+		write(f, 3, 0, "How Many?", color, true)
+		write(f, 1, 1, "None", ink)
+		write(f, 0, 2, ARROW_LEFT, ink)
+		label := "Buy" if place.kind == .Shop_Buy_Count else "Sell"
+		write(f, LAST - len(label), 1, label, ink)
+		if shop_door(g, place, LAST, 2) {
+			write(f, LAST, 2, ARROW_RIGHT, ink)
 		}
-		write(f, LAST, LAST - 1, ARROW_RIGHT, ink)
-	case .Island, .Town, .Camp, .Eating, .Quest, .Thanks:
 	}
 	for i in 0 ..< MAX_SPOTS {
 		if berry, ok := shop_spot(g, place, i); ok {
-			c, r := spot_position(i)
+			c, r := spot_position(place.kind, i)
 			draw_sprite(f, BERRIES + int(berry), c, r)
 		}
 	}
 	draw_sprite(f, TAGON, place.column, place.row)
 	for i in 0 ..< MAX_SPOTS {
 		if place.picked >> uint(i) & 1 != 0 {
-			c, r := spot_position(i)
+			c, r := spot_position(place.kind, i)
 			draw_sprite(f, BOXES + int(ink), c, r)
 		}
 	}
@@ -314,11 +367,12 @@ draw_quest :: proc(f: ^Frame, g: ^Game, place: ^Place) {
 			write(f, 1, 5, "house in", ink)
 			write(f, 1, 6, city_names[to.name], to.color)
 			draw_way(f, city.atlas_column, city.atlas_row, to, 1, 8, ink)
-			pays(f, 10, "Pays", quest.pay, ink)
+			write(f, 1, 10, fmt.bprintf(buffer[:], "Walk %02d:%02d", quest.walk / 60, quest.walk % 60), ink)
+			pays(f, 11, "Pays", quest.pay, ink)
 			if is_carrying_from(g, city_index, house_index) {
-				write(f, 1, 11, "You have it.", ink)
+				write(f, 1, 12, "You have it.", ink)
 			} else if g.player.parcel.carried {
-				write(f, 1, 11, "Hands full!", ink)
+				write(f, 1, 12, "Hands full!", ink)
 			}
 		}
 	}
@@ -343,52 +397,76 @@ draw_quest :: proc(f: ^Frame, g: ^Game, place: ^Place) {
 }
 
 // Screens to go to a town, as arrows with numbers, on two rows. Nothing once there.
-draw_way :: proc(f: ^Frame, atlas_column, atlas_row: int, to: ^City, column, row: int, ink: Color, limit := MAP_SIZE) {
+draw_way :: proc(f: ^Frame, atlas_column, atlas_row: int, to: ^City, column, row: int, ink: Color) {
 	buffer: [16]u8
 	line := row
 	if down := to.atlas_row - atlas_row; down != 0 {
-		write(f, column, line, fmt.bprintf(buffer[:], "%s%d", ARROW_DOWN if down > 0 else ARROW_UP, abs(down)), ink, limit = limit)
+		write(f, column, line, fmt.bprintf(buffer[:], "%s%d", ARROW_DOWN if down > 0 else ARROW_UP, abs(down)), ink)
 		line += 1
 	}
 	if right := to.atlas_column - atlas_column; right != 0 {
-		write(f, column, line, fmt.bprintf(buffer[:], "%s%d", ARROW_RIGHT if right > 0 else ARROW_LEFT, abs(right)), ink, limit = limit)
+		write(f, column, line, fmt.bprintf(buffer[:], "%s%d", ARROW_RIGHT if right > 0 else ARROW_LEFT, abs(right)), ink)
 	}
 }
 
-// The parcel being carried: whose house, the start of the town's name, and the way there from here.
-draw_parcel :: proc(f: ^Frame, g: ^Game) {
+// Beside the map: the time left before sleep and the next meal, health, money, berries, and any parcel.
+draw_stats :: proc(f: ^Frame, g: ^Game) {
 	LIMIT :: STATS_COLUMN + 5
-	parcel := g.player.parcel
-	if !parcel.carried {
-		return
-	}
-	quest := quest_of(g, parcel.city, parcel.house)
-	to := &g.cities[quest.city]
-	draw_sprite(f, HOUSES + int(to.houses[quest.house].color), STATS_COLUMN, 5)
-	write(f, STATS_COLUMN, 6, city_names[to.name], to.color, limit = LIMIT)
-	draw_way(f, g.player.atlas_column, g.player.atlas_row, to, STATS_COLUMN, 7, .Silver, LIMIT)
-}
-
-draw_stats :: proc(f: ^Frame, p: ^Player) {
-	LIMIT :: STATS_COLUMN + 5
+	p := &g.player
 	for c in STATS_COLUMN ..< LIMIT {
 		for r in 0 ..< MAP_SIZE {
 			write(f, c, r, " ", .Crimson, limit = LIMIT)
 		}
 	}
 	buffer: [32]u8
-	write(f, STATS_COLUMN, 0, fmt.bprintf(buffer[:], "%02d:%02d", p.awake / 60, p.awake % 60), .Azure, limit = LIMIT)
-	write(f, STATS_COLUMN, 1, fmt.bprintf(buffer[:], "%02d:%02d", p.hunger / 60, p.hunger % 60), .Copper, limit = LIMIT)
+	clock :: proc(buffer: []u8, minutes: i32) -> string {
+		left := max(0, minutes)
+		return fmt.bprintf(buffer, "%02d:%02d", left / 60, left % 60)
+	}
+	write(f, STATS_COLUMN, 0, "Sleep", .Azure, limit = LIMIT)
+	write(f, STATS_COLUMN, 1, clock(buffer[:], DAY_MINUTES - p.awake), .Azure, limit = LIMIT)
+	write(f, STATS_COLUMN, 2, "Meal", .Copper, limit = LIMIT)
+	write(f, STATS_COLUMN, 3, clock(buffer[:], MEAL_MINUTES - p.hunger), .Copper, limit = LIMIT)
 	left := health(p)
 	if left < 0 {
-		write(f, STATS_COLUMN, 2, "DEAD!", .Crimson, true, LIMIT)
+		write(f, STATS_COLUMN, 4, "DEAD!", .Crimson, true, LIMIT)
 	} else {
 		for i in 0 ..< 5 {
 			heart := FULL_HEART if left > 1 else HALF_HEART if left == 1 else EMPTY_HEART
-			write(f, STATS_COLUMN + i, 2, heart, .Crimson, limit = LIMIT)
+			write(f, STATS_COLUMN + i, 4, heart, .Crimson, limit = LIMIT)
 			left = max(0, left - 2)
 		}
 	}
 	cash := fmt.bprintf(buffer[:], "$%d", min(p.money, 9999))
-	write(f, LIMIT - len(cash), 3, cash, .Gold, limit = LIMIT)
+	write(f, LIMIT - len(cash), 5, cash, .Gold, limit = LIMIT)
+
+	row := 6
+	for berry in Color {
+		if p.foods[berry] > 0 {
+			draw_sprite(f, BERRIES + int(berry), STATS_COLUMN, row)
+			count := fmt.bprintf(buffer[:], "%d", min(p.foods[berry], 9999))
+			write(f, LIMIT - len(count), row, count, berry, limit = LIMIT)
+			row += 1
+		}
+	}
+
+	// The parcel, on the bottom rows: whose house, the start of the town's name, and the way there from here.
+	// There is no room for the way beside all eight kinds of berry, so then the name gives up its row.
+	if parcel := p.parcel; parcel.carried {
+		quest := quest_of(g, parcel.city, parcel.house)
+		to := &g.cities[quest.city]
+		if row < MAP_SIZE - 1 {
+			draw_sprite(f, HOUSES + int(to.houses[quest.house].color), STATS_COLUMN, MAP_SIZE - 2)
+			write(f, STATS_COLUMN + 1, MAP_SIZE - 2, city_names[to.name], to.color, limit = LIMIT)
+		}
+		down, right := to.atlas_row - p.atlas_row, to.atlas_column - p.atlas_column
+		vertical := fmt.bprintf(buffer[:16], "%s%d", ARROW_DOWN if down > 0 else ARROW_UP, abs(down)) if down != 0 else ""
+		across := fmt.bprintf(buffer[16:], "%s%d", ARROW_RIGHT if right > 0 else ARROW_LEFT, abs(right)) if right != 0 else ""
+		if len(vertical) + len(across) > LIMIT - STATS_COLUMN { // both 10 or more: the longer way first
+			across = across if abs(right) > abs(down) else ""
+			vertical = vertical if across == "" else ""
+		}
+		write(f, STATS_COLUMN, MAP_SIZE - 1, vertical, .Silver, limit = LIMIT)
+		write(f, STATS_COLUMN + len(vertical), MAP_SIZE - 1, across, .Silver, limit = LIMIT)
+	}
 }

@@ -7,7 +7,7 @@ package game
 // needs only that number. It never touches Game.rng: the island and its bushes stay the original's.
 
 QUEST_WAIT :: 3 * DAY_MINUTES // from finishing an errand to the house's next
-PARCEL_PAY :: 3 // dollars for each screen between the two towns
+PARCEL_PAY :: 8 // dollars for each hour of the quickest walk between the two towns
 PARCEL_TOWNS :: 8 // a parcel goes to one of this many nearest towns
 
 Quest_Kind :: enum u8 {
@@ -21,6 +21,7 @@ Quest :: struct {
 	berry: Color,
 	count: i32,
 	city, house: int, // where the parcel goes
+	walk: i32, // the quickest way there, in minutes
 }
 
 Quest_House :: struct {
@@ -40,12 +41,93 @@ Parcel :: struct {
 @(rodata)
 QUEST_WEIGHT := [Color]int{.Crimson = 6, .Copper = 6, .Gold = 6, .Jade = 5, .Turquoise = 4, .Azure = 3, .Amethyst = 2, .Silver = 1}
 @(rodata)
-QUEST_LEAST := [Color]int{.Crimson = 5, .Copper = 4, .Gold = 3, .Jade = 2, .Turquoise = 2, .Azure = 1, .Amethyst = 1, .Silver = 1}
+QUEST_LEAST := [Color]int{.Crimson = 5, .Copper = 4, .Gold = 3, .Jade = 2, .Turquoise = 1, .Azure = 1, .Amethyst = 1, .Silver = 1}
 @(rodata)
-QUEST_MOST := [Color]int{.Crimson = 9, .Copper = 6, .Gold = 5, .Jade = 4, .Turquoise = 3, .Azure = 2, .Amethyst = 1, .Silver = 1}
+QUEST_MOST := [Color]int{.Crimson = 9, .Copper = 6, .Gold = 5, .Jade = 4, .Turquoise = 1, .Azure = 1, .Amethyst = 1, .Silver = 1}
+// For one berry. The rarer half pays a little more than a new shop charges, so it can be bought at a profit.
+@(rodata)
+QUEST_PAY := [Color]i32{.Crimson = 1, .Copper = 2, .Gold = 3, .Jade = 5, .Turquoise = 12, .Azure = 21, .Amethyst = 37, .Silver = 80}
 
 city_distance :: proc(a, b: ^City) -> int {
 	return abs(a.atlas_column - b.atlas_column) + abs(a.atlas_row - b.atlas_row)
+}
+
+// Minutes of the quickest walk from one town to another. Worked out once for each town asked about.
+walk_between :: proc(g: ^Game, from, to: int) -> i32 {
+	if !g.walks_known[from] {
+		g.walks_known[from] = true
+		measure_walks(g, from)
+	}
+	return i32(g.walks[from][to])
+}
+
+@(private = "file")
+walk_minutes := [Terrain]int{.Water = 0, .Grass = 2, .Path = 1, .Tree = 5, .Bush = 5}
+
+// Dijkstra's algorithm with a ring of six lists, one for each minute, as no step takes more than five.
+@(private = "file")
+measure_walks :: proc(g: ^Game, from: int) {
+	SIZE :: ATLAS_SIZE * MAP_SIZE
+	NONE :: -1
+	Cells :: [SIZE * SIZE]i32
+	@(static) best, next, previous: Cells // the fewest minutes, and each list's links
+	for &value in best {
+		value = max(i32)
+	}
+	heads := [6]i32{NONE, NONE, NONE, NONE, NONE, NONE}
+	place, step := &g.cities[from], [4][2]int{{0, -1}, {1, 0}, {0, 1}, {-1, 0}}
+	start := (place.atlas_row * MAP_SIZE + CENTER) * SIZE + place.atlas_column * MAP_SIZE + CENTER
+	best[start], next[start], heads[0] = 0, NONE, i32(start)
+	previous[start] = NONE
+	empty := 0
+	for minute := 0; empty < len(heads); minute += 1 {
+		ring := minute % len(heads)
+		if heads[ring] == NONE {
+			empty += 1
+			continue
+		}
+		empty = 0
+		for heads[ring] != NONE {
+			at := int(heads[ring])
+			heads[ring] = next[at]
+			if next[at] != NONE {
+				previous[next[at]] = NONE
+			}
+			x, y := at % SIZE, at / SIZE
+			land := &g.atlas[x / MAP_SIZE][y / MAP_SIZE].cells[x % MAP_SIZE][y % MAP_SIZE]
+			if land.item == .Town {
+				g.walks[from][g.atlas[x / MAP_SIZE][y / MAP_SIZE].city] = u16(minute)
+			}
+			for d in step {
+				nx, ny := x + d.x, y + d.y
+				if nx < 0 || ny < 0 || nx >= SIZE || ny >= SIZE {
+					continue
+				}
+				cost := walk_minutes[g.atlas[nx / MAP_SIZE][ny / MAP_SIZE].cells[nx % MAP_SIZE][ny % MAP_SIZE].terrain]
+				to := ny * SIZE + nx
+				if cost == 0 || i32(minute + cost) >= best[to] {
+					continue
+				}
+				if best[to] != max(i32) { // take it out of the list it waits in
+					if previous[to] == NONE {
+						heads[int(best[to]) % len(heads)] = next[to]
+					} else {
+						next[previous[to]] = next[to]
+					}
+					if next[to] != NONE {
+						previous[next[to]] = previous[to]
+					}
+				}
+				best[to] = i32(minute + cost)
+				list := (minute + cost) % len(heads)
+				previous[to], next[to] = NONE, heads[list]
+				if heads[list] != NONE {
+					previous[heads[list]] = i32(to)
+				}
+				heads[list] = i32(to)
+			}
+		}
+	}
 }
 
 quest_of :: proc(g: ^Game, city_index, house_index: int) -> (quest: Quest) {
@@ -73,7 +155,8 @@ quest_of :: proc(g: ^Game, city_index, house_index: int) -> (quest: Quest) {
 			quest.city = near[roll(&state, 0, count - 1)]
 			to := &g.cities[quest.city]
 			quest.house = roll(&state, 0, to.house_count - 1)
-			quest.pay = PARCEL_PAY * i32(city_distance(city, to))
+			quest.walk = walk_between(g, city_index, quest.city)
+			quest.pay = max(1, (PARCEL_PAY * quest.walk + 30) / 60)
 			return
 		}
 	}
@@ -91,7 +174,7 @@ quest_of :: proc(g: ^Game, city_index, house_index: int) -> (quest: Quest) {
 		pick -= weight
 	}
 	quest.count = i32(roll(&state, QUEST_LEAST[quest.berry], QUEST_MOST[quest.berry]))
-	quest.pay = quest.count * PRICES[quest.berry]
+	quest.pay = quest.count * QUEST_PAY[quest.berry]
 	return
 }
 
@@ -137,11 +220,11 @@ enter_house :: proc(g: ^Game) {
 		if quest.city == city && quest.house == house {
 			finish_quest(g, parcel.city, parcel.house, quest.pay)
 			parcel^ = {}
-			push_place(g, {kind = .Thanks, column = 1, row = 1, pay = quest.pay})
+			push_place(g, {kind = .Thanks, column = CENTER, row = MAP_SIZE - 2, pay = quest.pay})
 			return
 		}
 	}
-	push_place(g, {kind = .Quest, column = 1, row = 1})
+	push_place(g, {kind = .Quest, column = CENTER, row = MAP_SIZE - 2})
 }
 
 Quest_Door :: enum u8 { // the right-hand door
@@ -189,7 +272,7 @@ walk_quest :: proc(g: ^Game, place: ^Place, dx, dy: int) {
 		quest := quest_of(g, city, house)
 		g.player.foods[quest.berry] -= quest.count
 		finish_quest(g, city, house, quest.pay)
-		place^ = {kind = .Thanks, column = 1, row = 1, pay = quest.pay}
+		place^ = {kind = .Thanks, column = CENTER, row = MAP_SIZE - 2, pay = quest.pay}
 	case .Take:
 		g.player.parcel = {true, city, house}
 		pop_place(g)

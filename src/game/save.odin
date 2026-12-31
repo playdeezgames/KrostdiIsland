@@ -3,7 +3,7 @@ package game
 // A save is a list of numbers: the island's seed, then everything that changes in play. Loading builds the
 // island again from the seed. Changing anything in world.odin therefore needs a new SAVE_VERSION.
 
-SAVE_VERSION :: 2 // 1 had no quests; it still loads
+SAVE_VERSION :: 3 // 1 had no quests, 2 had the original's shops and meals; both still load
 SAVE_MAX :: 4096
 
 Save :: [SAVE_MAX]i32
@@ -45,6 +45,7 @@ save_game :: proc(g: ^Game, data: ^Save) -> int {
 	put(&s, g.seed >> 16)
 	put(&s, g.rng & 0xFFFF)
 	put(&s, g.rng >> 16)
+	put(&s, int(g.start))
 	for v in ([?]int{p.atlas_column, p.atlas_row, p.column, p.row}) {
 		put(&s, v)
 	}
@@ -66,6 +67,7 @@ save_game :: proc(g: ^Game, data: ^Save) -> int {
 		put(&s, int(u32(place.picked & 0x3FFFF)))
 		put(&s, int(u32(place.picked >> 18)))
 		put(&s, place.pay)
+		put(&s, place.fed)
 	}
 	put(&s, int(p.parcel.carried))
 	put(&s, p.parcel.city)
@@ -104,10 +106,12 @@ load_game :: proc(g: ^Game, data: ^Save, count: int) -> bool {
 	version := take(&s, 1, SAVE_VERSION)
 	seed_low, seed_high := take(&s, 0, 0xFFFF), take(&s, 0, 0xFFFF)
 	rng_low, rng_high := take(&s, 0, 0xFFFF), take(&s, 0, 0xFFFF)
+	start := Start(take(&s, 0, len(Start) - 1)) if version >= 3 else .Nothing
 	if s.bad {
 		return false
 	}
 	init_game(g, u32(seed_high) << 16 | u32(seed_low))
+	g.start = start
 	g.rng = u32(rng_high) << 16 | u32(rng_low)
 
 	p := &g.player
@@ -132,7 +136,7 @@ load_game :: proc(g: ^Game, data: ^Save, count: int) -> bool {
 		p.food_order[i] = kind
 		p.foods[kind] = i32(take(&s, 0, BIG))
 	}
-	g.banner = Banner(take(&s, 0, len(Banner) - 1))
+	g.banner, g.banner_left = Banner(take(&s, 0, len(Banner) - 1)), MESSAGE_TIME
 	g.depth = take(&s, 1, MAX_PLACES)
 	for &place, i in g.places[:g.depth] {
 		place.kind = Place_Kind(take(&s, 0, len(Place_Kind) - 1))
@@ -143,6 +147,15 @@ load_game :: proc(g: ^Game, data: ^Save, count: int) -> bool {
 		place.picked = u64(high) << 18 | u64(low)
 		if version >= 2 {
 			place.pay = i32(take(&s, 0, BIG))
+		}
+		if version >= 3 {
+			place.fed = i32(take(&s, 0, 1000))
+		}
+		#partial switch place.kind {
+		case .Shop, .Shop_Buy, .Shop_Sell, .Shop_Buy_Count, .Shop_Sell_Count:
+			if version < 3 {
+				place = SHOP_ENTRANCE // the rooms were laid out differently
+			}
 		}
 		if (i == 0) != (place.kind == .Island) {
 			return false

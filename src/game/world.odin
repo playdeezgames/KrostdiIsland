@@ -360,8 +360,9 @@ random_land :: proc(g: ^Game) -> (atlas_column, atlas_row, column, row: int) {
 }
 
 // A new island and a new player. Game is large: keep it in a global or on the heap.
-init_game :: proc(g: ^Game, seed: u32) {
+init_game :: proc(g: ^Game, seed: u32, start := Start.Nothing) {
 	mem.zero_item(g)
+	g.start = start
 	g.seed = seed
 	g.rng = seed
 
@@ -461,6 +462,12 @@ init_game :: proc(g: ^Game, seed: u32) {
 		}
 	}
 
+	if start == .Food_And_Money || start == .Money {
+		g.player.money = START_MONEY
+	}
+	if start == .Food_And_Money || start == .Food {
+		add_food(&g.player, .Crimson, START_FOOD)
+	}
 	g.player.alive = true
 	g.banner = .Welcome
 	g.depth = 1

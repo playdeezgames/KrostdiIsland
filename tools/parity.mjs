@@ -1,7 +1,8 @@
 // Plays the original JavaScript and the built wasm side by side: the same random numbers, the same keys,
-// and every frame compared pixel for pixel. A bot steers towards bushes, towns, shops and the tent, with
-// some random keys, so every screen is visited, except the quest houses: the original has nothing in them,
-// so the bot stays outside. Needs tools/build.sh first.
+// and the play area (not the panel beside it) compared pixel for pixel. It covers what the port still shares
+// with the original: the island, walking, towns, bushes, the tent and the first week's one-berry meals. The
+// bot stays out of shops and quest houses, and each island ends after a week, when meals begin to grow.
+// The tag faithful-2014 is the last version that matched in everything. Needs tools/build.sh first.
 // Usage: node tools/parity.mjs [islands] [keys per island] [first seed]
 import fs from "node:fs";
 import path from "node:path";
@@ -135,23 +136,23 @@ function route(size, x, y, open, goal) {
 	return null;
 }
 
-const seen = { meals: 0, "towns entered": 0, "shops entered": 0, camps: 0, "sleep points recovered": 0, purchases: 0, sales: 0, deaths: 0 };
+const seen = { meals: 0, "towns entered": 0, camps: 0, "sleep points recovered": 0, deaths: 0 };
 const note = (what) => { seen[what] = (seen[what] || 0) + 1; };
 let aim = null;
 
-// Whether a key would walk into a house that is not the shop.
-function entersQuest(key) {
+// Whether a key would walk into a house, shop or not.
+function entersHouse(key) {
 	const city = old.controllers[0].city;
 	if (!city) return false;
 	const [, dx, dy] = DIRECTIONS.find((d) => d[0] === key);
 	const at = city.map.columns[city.playerX + dx]?.rows[city.playerY + dy];
-	return at !== undefined && at.item.endsWith("house") && !at.shop;
+	return at !== undefined && at.item.endsWith("house");
 }
 
 function chooseKey() {
 	for (;;) {
 		const key = nextKey();
-		if (!entersQuest(key)) return key;
+		if (!entersHouse(key)) return key;
 		old.controllers[0].goal = undefined;
 	}
 }
@@ -185,15 +186,10 @@ function nextKey() {
 			const doors = [];
 			for (let i = 0; i < 15; i++) for (const [dx, dy] of [[0, i], [14, i], [i, 0], [i, 14]]) {
 				if (!terrains[map.columns[dx].rows[dy].terrain].passable()) continue;
-				if (top.shop && (dy === 14 || dx === 0 && dy === 13) && Math.random() < 0.7) continue; // mostly trade
 				doors.push([dx, dy]);
 			}
 			top.goal = (Math.random() < 0.6 && pick(goals)) || pick(doors) || null;
 			top.leave = top.goal && doors.some((d) => d[0] === top.goal[0] && d[1] === top.goal[1]);
-			if (top.city && !top.shopped && Math.random() < 0.7) {
-				top.shopped = true;
-				map.columns.forEach((c, cx) => c.rows.forEach((at, cy) => { if (at.shop) { top.goal = [cx, cy]; top.leave = false; } }));
-			}
 		}
 		const goal = top.goal;
 		if (goal && goal[0] === x && goal[1] === y) {
@@ -215,48 +211,58 @@ function compare(where) {
 	const at = port.platform_draw();
 	const got = Buffer.from(port.memory ? port.memory.buffer : memory.memory.buffer, at, W * H * 4);
 	if (got.equals(pixels)) return;
-	const first = pixels.findIndex((v, i) => v !== got[i]) >> 2;
+	const first = pixels.findIndex((v, i) => v !== got[i] && (i >> 2) % W < H) >> 2;
+	if (first < 0) return; // only the panel differs
 	throw Error(`frames differ ${where}: first at cell ${(first % W) >> 3}, ${Math.floor(first / W) >> 3}`);
 }
 
-let frames = 0, reloads = 0;
+let warned = false, frames = 0, reloads = 0;
 for (let n = 0; n < ISLANDS; n++) {
 	const seed = (FIRST + n) * 2654435761 >>> 0;
 	state = seed;
 	aim = null;
+	warned = false;
 	old.controllers = [];
 	old.pushController(old);
 	old.initGame();
 	port.platform_new_game(seed);
 	compare(`on island ${n} at the start`);
-	// Half the bots start with money and berries, so trading is covered too. An edited save carries them in.
+	// Half the bots start with berries, so all meals are covered too. An edited save carries them in.
 	if (n % 2 === 1) {
-		old.player.money = 3000;
 		const kinds = ["crimson", "copper", "gold", "jade", "turquoise", "azure", "amethyst", "silver"];
 		for (const kind of kinds) old.player.foods[kind + "berries"] = 40;
 		const count = port.platform_save();
 		const view = new Int32Array(memory.memory.buffer, port.platform_save_ptr(), port.platform_save_max());
 		const numbers = Array.from(view.subarray(0, count));
-		numbers[9] = 3000; // money; then at 15 the number of kinds, and each kind with its count
-		numbers.splice(15, 1, 8, ...kinds.flatMap((_, i) => [i, 40]));
+		numbers.splice(16, 1, // the number of kinds, then each kind with its count
+			 8, ...kinds.flatMap((_, i) => [i, 40]));
 		view.set(numbers);
 		if (port.platform_load(numbers.length) !== 1) throw Error("the edited save was refused");
 		old.updatePlayerStats();
 	}
-	for (let k = 0; k < KEYS && old.player.alive; k++) {
+	for (let k = 0; k < KEYS && old.player.alive && old.player.counters.game < 7 * 24 * 60 - 60; k++) {
 		const key = chooseKey(), [, dx, dy] = DIRECTIONS.find((d) => d[0] === key);
-		const before = old.controllers.length, money = old.player.money, dep = old.player.counters.sleepDeprivation;
+		const before = old.controllers.length, starved = old.player.counters.starvation, dep = old.player.counters.sleepDeprivation;
+		// The original's town names go at the next key, but wait behind a meal.
+		if (old.controllers.length === 1 || old.controllers[0].city) {
+			port.platform_tick(10000);
+			warned = false;
+		}
 		old.handleKey(key);
 		port.platform_press(dx, dy);
+		if ((port.platform_alive() === 1) !== old.player.alive) throw Error("alive differs");
+		// When health goes, the port writes why over the map, and the original does not.
+		if (old.player.counters.starvation > starved || old.player.counters.sleepDeprivation > dep) {
+			note("health lost");
+			warned = true;
+		}
+		if (warned) continue;
 		frames++;
 		compare(`on island ${n} (seed ${seed}) after key ${k}`);
-		if ((port.platform_alive() === 1) !== old.player.alive) throw Error("alive differs");
 		if (old.controllers.length > before) {
 			const top = old.controllers[0];
-			note(top.city ? "towns entered" : top.shop ? "shops entered" : top.playerX === 7 ? "camps" : "meals");
+			note(top.city ? "towns entered" : top.playerX === 7 ? "camps" : "meals");
 		}
-		if (old.player.money > money) note("sales");
-		if (old.player.money < money) note("purchases");
 		if (old.player.counters.sleepDeprivation < dep) note("sleep points recovered");
 		if (old.controllers.length > 2) note("frames three places deep");
 		// Now and then: save, start the program afresh, load, and carry on.
@@ -274,5 +280,5 @@ for (let n = 0; n < ISLANDS; n++) {
 	if (!old.player.alive) note("deaths");
 }
 if (pixels.some((v, i) => i % 4 === 3 && v !== 255)) throw Error("the original leaves see-through pixels");
-console.log(`parity ok: ${ISLANDS} islands, ${frames} keys, every frame the same; ${reloads} save and reload checks`);
+console.log(`parity ok: ${ISLANDS} islands, ${frames} keys, the play area always the same; ${reloads} save and reload checks`);
 console.log(JSON.stringify(seen));

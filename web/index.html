@@ -12,12 +12,37 @@
 		width: min(100vw, calc((100vh - 7rem) * 4 / 3)); aspect-ratio: 4 / 3;
 	}
 	button { margin: 8px; font: 14px sans-serif; }
+	#arrows { display: none; }
+	@media (pointer: coarse) { /* touch screens only */
+		canvas { width: min(100vw, calc((100vh - 7rem - 200px) * 4 / 3)); }
+		#arrows { display: grid; grid-template-columns: repeat(3, 72px); grid-template-rows: repeat(2, 60px); gap: 6px; margin-top: 10px; }
+		#arrows button {
+			margin: 0; border: 2px solid #008080; border-radius: 8px; background: #202020; color: #ccc; font-size: 26px;
+			touch-action: none; user-select: none; -webkit-user-select: none; -webkit-touch-callout: none;
+		}
+		#arrows button.held { background: #008080; }
+		#arrows [data-way="up"] { grid-area: 1 / 2; }
+		#arrows [data-way="left"] { grid-area: 2 / 1; }
+		#arrows [data-way="down"] { grid-area: 2 / 2; }
+		#arrows [data-way="right"] { grid-area: 2 / 3; }
+	}
+	@media (pointer: coarse) and (orientation: landscape) { /* held sideways: the arrows go beside the picture */
+		body { padding-right: 250px; }
+		canvas { width: min(100vw - 250px, calc((100vh - 7rem) * 4 / 3)); }
+		#arrows { position: fixed; right: 12px; bottom: 24px; }
+	}
 	footer { padding: 0 16px 6px; text-align: center; font: 12px/1.4 sans-serif; color: #888; }
 	footer a { color: #bbb; }
 </style>
 </head>
 <body>
-<canvas id="screen" width="160" height="120" role="img" aria-label="Krostdi Island. Move with the arrow keys or a gamepad."></canvas>
+<canvas id="screen" width="160" height="120" role="img" aria-label="Krostdi Island. Move with the arrow keys, a gamepad or the arrow buttons."></canvas>
+<div id="arrows">
+	<button data-way="up" aria-label="Up">▲</button>
+	<button data-way="left" aria-label="Left">◀</button>
+	<button data-way="down" aria-label="Down">▼</button>
+	<button data-way="right" aria-label="Right">▶</button>
+</div>
 <button id="restart">Restart</button>
 <footer>
 	Krostdi Island by TheGrumpyGameDev, 2014. Port made with AI: code by Claude Code at the author's direction.<span class="ll-only" hidden> Feedback by LootLocker.</span><br>
@@ -43,7 +68,7 @@ if (feedback) {
 </script>
 <script>
 (async function () {
-	const SAVE_KEY = "krostdi-island:save";
+	const SAVE_KEY = "krostdi-island:save", RECORDS_KEY = "krostdi-island:records", STARTS = 4;
 	const canvas = document.getElementById("screen");
 	const ctx = canvas.getContext("2d");
 	const image = ctx.createImageData(canvas.width, canvas.height);
@@ -68,6 +93,7 @@ if (feedback) {
 				localStorage.setItem(SAVE_KEY, JSON.stringify(Array.from(saveNumbers().subarray(0, count))));
 			} else {
 				localStorage.removeItem(SAVE_KEY);
+				localStorage.setItem(RECORDS_KEY, JSON.stringify(Array.from({ length: STARTS }, (_, i) => ex.platform_record(i))));
 			}
 		} catch (e) {}
 	}
@@ -79,12 +105,20 @@ if (feedback) {
 			return ex.platform_load(numbers.length) === 1;
 		} catch (e) { return false; }
 	}
-	function newGame() {
-		ex.platform_new_game(crypto.getRandomValues(new Uint32Array(1))[0]);
-		save();
+	function loadRecords() {
+		try {
+			const records = JSON.parse(localStorage.getItem(RECORDS_KEY));
+			if (!Array.isArray(records)) return;
+			records.slice(0, STARTS).forEach((days, i) => { if (Number.isInteger(days)) ex.platform_set_record(i, days); });
+		} catch (e) {}
+	}
+	// The room where a new island is chosen. The one being played stays until then.
+	function openPicker() {
+		ex.platform_open_picker(crypto.getRandomValues(new Uint32Array(1))[0]);
+		draw();
 	}
 
-	// Keys, d-pad and left stick all give one held direction. It steps at once, then walks after a pause.
+	// Keys, arrow buttons, d-pad and left stick all give one held direction. It steps at once, then walks after a pause.
 	// The game says when a held direction should stop; it then has to be let go and pressed again.
 	const FIRST_PAUSE = 250, STEP_PAUSE = 100; // milliseconds
 	const KEYS = { ArrowLeft: "left", ArrowRight: "right", ArrowUp: "up", ArrowDown: "down" };
@@ -95,7 +129,7 @@ if (feedback) {
 	function take(next) {
 		const now = performance.now(), fresh = next !== direction;
 		direction = next;
-		if (!direction || !ex.platform_alive() || !(fresh || walking && now >= nextStep)) return;
+		if (!direction || !(ex.platform_alive() || ex.platform_picking()) || !(fresh || walking && now >= nextStep)) return;
 		walking = ex.platform_press(...STEPS[direction]) === 1;
 		nextStep = now + (fresh ? FIRST_PAUSE : STEP_PAUSE);
 		draw();
@@ -118,11 +152,21 @@ if (feedback) {
 	}
 	let padWay = null, padButton = false;
 	const wanted = () => heldKeys.at(-1) || padWay;
+	let lastFrame = performance.now();
 	function frame() {
+		const now = performance.now();
+		if (ex.platform_tick(Math.min(1000, Math.round(now - lastFrame)))) draw();
+		lastFrame = now;
 		const pad = readPads();
 		padWay = pad.way;
-		// A or Start begins a new island, but only once dead, so it cannot throw a living one away.
-		if (pad.button && !padButton && !ex.platform_alive()) startAgain();
+		// Once dead, A or Start opens the picker, and there it takes the line the player stands at.
+		if (pad.button && !padButton) {
+			if (ex.platform_picking()) {
+				ex.platform_press(1, 0);
+				draw();
+				save();
+			} else if (!ex.platform_alive()) openPicker();
+		}
 		padButton = pad.button;
 		take(wanted());
 		requestAnimationFrame(frame);
@@ -145,13 +189,31 @@ if (feedback) {
 		letGo(KEYS[e.key]);
 		take(wanted());
 	});
+	for (const button of document.querySelectorAll("#arrows button")) {
+		const way = button.dataset.way;
+		const release = () => {
+			if (!button.classList.contains("held")) return;
+			button.classList.remove("held");
+			letGo(way);
+			take(wanted());
+		};
+		button.addEventListener("pointerdown", (e) => {
+			e.preventDefault();
+			button.classList.add("held");
+			letGo(way);
+			heldKeys.push(way);
+			take(way);
+		});
+		for (const end of ["pointerup", "pointercancel", "lostpointercapture"]) button.addEventListener(end, release);
+		button.addEventListener("contextmenu", (e) => e.preventDefault());
+	}
 	window.addEventListener("blur", () => { heldKeys.length = 0; });
-	function startAgain() { newGame(); draw(); }
 	const restart = document.getElementById("restart");
-	restart.addEventListener("click", () => { startAgain(); restart.blur(); });
+	restart.addEventListener("click", () => { openPicker(); restart.blur(); });
 
-	if (!load()) newGame();
-	draw();
+	loadRecords();
+	if (load()) draw();
+	else openPicker();
 	requestAnimationFrame(frame);
 })();
 </script>

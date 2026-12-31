@@ -1,12 +1,24 @@
 package game
 
-// The rules, ported from the original's controllers. No browser code here, so `odin test` runs natively.
-// The odd-looking corners are the original's and deliberate; see QUIRKS.md before changing any.
+// The rules: the original's controllers, and the changes the author agreed in DECISIONS.md. No browser code
+// here, so `odin test` runs natively. Odd-looking corners are deliberate; see QUIRKS.md before changing any.
 
 MEAL_MINUTES :: 8 * 60
 DAY_MINUTES :: 24 * 60
 MAX_HEALTH :: 10
 MAX_PLACES :: 4
+MEAL_GROWTH_DAYS :: 7 // a meal takes one more unit of food each time this many days have gone by
+BED_PRICE :: 10
+MESSAGE_TIME :: 3000 // milliseconds a town's name or a warning stays up
+
+Start :: enum u8 {
+	Food_And_Money,
+	Money,
+	Food,
+	Nothing,
+}
+START_MONEY :: 8
+START_FOOD :: 3 // crimson berries
 
 @(rodata)
 PRICES := [Color]i32{.Crimson = 1, .Copper = 2, .Gold = 3, .Jade = 5, .Turquoise = 8, .Azure = 13, .Amethyst = 21, .Silver = 34}
@@ -24,10 +36,16 @@ Player :: struct {
 	parcel: Parcel,
 }
 
-Banner :: enum u8 { // writing over the island map, gone at the next key
+Banner :: enum u8 { // writing over the island map
 	None,
-	Welcome,
-	Town_Name,
+	Welcome, // gone at the next key
+	Town_Name, // gone after MESSAGE_TIME, or on leaving the screen
+}
+
+Warning :: enum u8 { // why health was just lost; not saved
+	None,
+	Hungry,
+	No_Sleep,
 }
 
 Place_Kind :: enum u8 {
@@ -51,6 +69,7 @@ Place :: struct {
 	berry: Color, // the two count rooms
 	picked: u64, // the two count rooms: which of the 36 spots are boxed
 	pay: i32, // Thanks: what was just earned
+	fed: i32, // Eating: food eaten at this meal so far
 }
 
 Game :: struct {
@@ -58,8 +77,14 @@ Game :: struct {
 	atlas: [ATLAS_SIZE][ATLAS_SIZE]Screen,
 	cities: [MAX_CITIES]City,
 	city_count: int,
+	walks: [MAX_CITIES][MAX_CITIES]u16, // see walk_between
+	walks_known: [MAX_CITIES]bool,
+	start: Start,
 	player: Player,
 	banner: Banner,
+	banner_left: i32, // milliseconds
+	warning: Warning,
+	warning_left: i32, // milliseconds
 	places: [MAX_PLACES]Place,
 	depth: int,
 }
@@ -117,6 +142,39 @@ sleep :: proc(p: ^Player) {
 	}
 }
 
+// How filling a berry is: crimson 1, up to silver 8.
+food_value :: proc(berry: Color) -> i32 {
+	return i32(berry) + 1
+}
+
+// The food one meal takes now.
+meal_size :: proc(p: ^Player) -> i32 {
+	return 1 + p.game / (MEAL_GROWTH_DAYS * DAY_MINUTES)
+}
+
+days_survived :: proc(p: ^Player) -> i32 {
+	return p.game / DAY_MINUTES
+}
+
+// Real time going by, in milliseconds. True if something on screen went away.
+tick :: proc(g: ^Game, passed: i32) -> (changed: bool) {
+	if g.warning != .None {
+		g.warning_left -= passed
+		if g.warning_left <= 0 {
+			g.warning = .None
+			changed = true
+		}
+	}
+	if g.banner == .Town_Name {
+		g.banner_left -= passed
+		if g.banner_left <= 0 {
+			g.banner = .None
+			changed = true
+		}
+	}
+	return
+}
+
 add_food :: proc(p: ^Player, berry: Color, count: i32) {
 	known := false
 	for kind in p.food_order[:p.food_kinds] {
@@ -148,13 +206,28 @@ standing :: proc(g: ^Game) -> Standing {
 	return {g.depth, place.kind, p.atlas_column, p.atlas_row, column, row}
 }
 
+total_food :: proc(p: ^Player) -> (total: i32) {
+	for count in p.foods {
+		total += count
+	}
+	return
+}
+
 // One arrow key, for a player who may be holding it. False when holding should stop: after a bump, a berry
-// picked in a shop, a new place, or death. So a held key cannot walk through a screen that has just opened.
+// picked in a shop or eaten, a night in a bed, a new place, or death. So a held key cannot walk through a
+// screen that has just opened.
 press_held :: proc(g: ^Game, dx, dy: int) -> bool {
-	before := standing(g)
+	before, money, food := standing(g), g.player.money, total_food(&g.player)
 	press(g, dx, dy)
 	after := standing(g)
-	return g.player.alive && after != before && after.depth == before.depth && after.kind == before.kind
+	return(
+		g.player.alive &&
+		after != before &&
+		after.depth == before.depth &&
+		after.kind == before.kind &&
+		g.player.money == money &&
+		total_food(&g.player) >= food \
+	)
 }
 
 // One arrow key.
@@ -162,6 +235,7 @@ press :: proc(g: ^Game, dx, dy: int) {
 	if !g.player.alive {
 		return
 	}
+	starvation, sleep_deprivation := g.player.starvation, g.player.sleep_deprivation
 	place := top_place(g)
 	switch place.kind {
 	case .Island:
@@ -177,6 +251,11 @@ press :: proc(g: ^Game, dx, dy: int) {
 	case .Quest, .Thanks:
 		walk_quest(g, place, dx, dy)
 	}
+	if g.player.starvation > starvation {
+		g.warning, g.warning_left = .Hungry, MESSAGE_TIME
+	} else if g.player.sleep_deprivation > sleep_deprivation {
+		g.warning, g.warning_left = .No_Sleep, MESSAGE_TIME
+	}
 	if health(&g.player) < 0 {
 		g.player.alive = false
 	}
@@ -184,7 +263,9 @@ press :: proc(g: ^Game, dx, dy: int) {
 
 walk_island :: proc(g: ^Game, dx, dy: int) {
 	p := &g.player
-	g.banner = .None
+	if g.banner == .Welcome {
+		g.banner = .None
+	}
 	ac, ar, c, r := p.atlas_column, p.atlas_row, p.column + dx, p.row + dy
 	if c < 0 {
 		c += MAP_SIZE
@@ -228,8 +309,11 @@ walk_island :: proc(g: ^Game, dx, dy: int) {
 			}
 			changed := ac != p.atlas_column || ar != p.atlas_row
 			p.atlas_column, p.atlas_row, p.column, p.row = ac, ar, c, r
-			if changed && g.atlas[ac][ar].city >= 0 {
-				g.banner = .Town_Name
+			if changed {
+				g.banner = .None
+				if g.atlas[ac][ar].city >= 0 {
+					g.banner, g.banner_left = .Town_Name, MESSAGE_TIME
+				}
 			}
 		}
 	}
@@ -284,7 +368,7 @@ walk_town :: proc(g: ^Game, dx, dy: int) {
 	city.column, city.row = c, r
 	if at.item == .House {
 		if c == city.shop_column && r == city.shop_row {
-			push_place(g, {kind = .Shop, column = 1, row = 1})
+			push_place(g, SHOP_ENTRANCE)
 		} else {
 			enter_house(g)
 		}
@@ -323,12 +407,19 @@ meal_at :: proc(p: ^Player, column, row: int) -> (berry: Color, ok: bool) {
 	return
 }
 
+// Each berry eaten counts for its food value, and what is over the meal's size is wasted. Leaving a meal
+// half eaten puts off the next one by just as much as was eaten; eating nothing costs health.
 walk_eating :: proc(g: ^Game, place: ^Place, dx, dy: int) {
 	p := &g.player
 	c, r := place.column + dx, place.row + dy
+	size := meal_size(p)
 	if !inside(c, r) {
-		p.hunger -= MEAL_MINUTES
-		p.starvation += 1
+		if place.fed > 0 {
+			p.hunger -= MEAL_MINUTES * place.fed / size
+		} else {
+			p.hunger -= MEAL_MINUTES
+			p.starvation += 1
+		}
 		pop_place(g)
 		return
 	}
@@ -339,35 +430,59 @@ walk_eating :: proc(g: ^Game, place: ^Place, dx, dy: int) {
 	if berry, ok := meal_at(p, c, r); ok {
 		p.foods[berry] -= 1
 		p.starvation = max(0, p.starvation - i32(berry)) // crimson heals 0, silver 7
-		p.hunger -= MEAL_MINUTES
-		pop_place(g)
+		place.fed += food_value(berry)
+		if place.fed >= size {
+			p.hunger -= MEAL_MINUTES
+			pop_place(g)
+		}
 	}
 }
 
 // ---- Shops ----
+//
+// The first room has a price board, and its four doors are on the top two rows: Buy and Sell, then Bed and
+// Leave. The other rooms have both doors on the second row, just above the goods.
 
+SHOP_ENTRANCE :: Place{kind = .Shop, column = 8, row = 1}
 SPOT_COLUMNS :: 6
 MAX_SPOTS :: 36
 
-spot_position :: proc(index: int) -> (column, row: int) {
-	return index % SPOT_COLUMNS * 2 + 2, index / SPOT_COLUMNS * 2 + 2
+// The two count rooms fill from the right, where the player comes in beside the Buy or Sell door.
+spot_position :: proc(kind: Place_Kind, index: int) -> (column, row: int) {
+	column = index % SPOT_COLUMNS * 2 + 2
+	if is_count_room(kind) {
+		column = MAP_SIZE - 1 - column
+	}
+	return column, index / SPOT_COLUMNS * 2 + 3
 }
 
-spot_at :: proc(column, row: int) -> int {
-	if column < 2 || row < 2 || column > 12 || row > 12 || column % 2 != 0 || row % 2 != 0 {
+spot_at :: proc(kind: Place_Kind, column, row: int) -> int {
+	column := MAP_SIZE - 1 - column if is_count_room(kind) else column
+	if column < 2 || row < 3 || column > 12 || row > 13 || column % 2 != 0 || row % 2 != 1 {
 		return -1
 	}
-	return (row / 2 - 1) * SPOT_COLUMNS + column / 2 - 1
+	return (row - 3) / 2 * SPOT_COLUMNS + column / 2 - 1
 }
 
-buy_price :: proc(city: ^City, berry: Color, count: i32) -> i32 {
+is_count_room :: proc(kind: Place_Kind) -> bool {
+	return kind == .Shop_Buy_Count || kind == .Shop_Sell_Count
+}
+
+// Each berry is priced in turn, so a batch costs the same as buying one at a time.
+buy_price :: proc(city: ^City, berry: Color, count: i32) -> (total: i32) {
 	supply := city.supply[berry]
-	return count * ((PRICES[berry] * (city.demand[berry] + count) + supply - 1) / supply)
+	for i in 1 ..= count {
+		total += (PRICES[berry] * (city.demand[berry] + i) + supply - 1) / supply
+	}
+	return
 }
 
 // Half the going rate, rounded down for each berry: crimson and copper fetch nothing at a new shop.
-sell_price :: proc(city: ^City, berry: Color, count: i32) -> i32 {
-	return count * (PRICES[berry] * city.demand[berry] / (2 * (city.supply[berry] + count)))
+sell_price :: proc(city: ^City, berry: Color, count: i32) -> (total: i32) {
+	for i in 1 ..= count {
+		total += PRICES[berry] * city.demand[berry] / (2 * (city.supply[berry] + i))
+	}
+	return
 }
 
 can_buy :: proc(g: ^Game, city: ^City, berry: Color) -> bool {
@@ -433,37 +548,42 @@ shop_can_sell :: proc(g: ^Game) -> bool {
 shop_door :: proc(g: ^Game, place: ^Place, c, r: int) -> bool {
 	LAST :: MAP_SIZE - 1
 	if place.kind == .Shop {
-		return(
-			c == CENTER && r == LAST ||
-			c == 0 && r == CENTER && shop_can_buy(g) ||
-			c == LAST && r == CENTER && shop_can_sell(g) \
-		)
+		switch {
+		case c == 0 && r == 1:
+			return shop_can_buy(g)
+		case c == LAST && r == 1:
+			return shop_can_sell(g)
+		case c == 0 && r == 2:
+			return g.player.money >= BED_PRICE
+		}
+		return c == LAST && r == 2
 	}
-	counting := place.kind == .Shop_Buy_Count || place.kind == .Shop_Sell_Count
-	return r == LAST - 1 && (c == 0 || c == LAST && counting)
+	return r == 2 && (c == 0 || c == LAST && is_count_room(place.kind) && place.picked != 0)
 }
 
 walk_shop :: proc(g: ^Game, place: ^Place, dx, dy: int) {
 	c, r := place.column + dx, place.row + dy
 	if !inside(c, r) {
-		if place.kind == .Shop && c < 0 {
-			place^ = {kind = .Shop_Buy, column = 1, row = 1}
-			return
+		if place.kind != .Shop {
+			if c >= MAP_SIZE {
+				trade(g, place)
+			}
+			place^ = SHOP_ENTRANCE
+		} else if r == 1 {
+			place^ = {kind = .Shop_Buy if c < 0 else .Shop_Sell, column = CENTER, row = 2}
+		} else if c < 0 {
+			g.player.money -= BED_PRICE
+			sleep(&g.player)
+			place^ = SHOP_ENTRANCE
+		} else {
+			pop_place(g)
 		}
-		if place.kind == .Shop && c >= MAP_SIZE {
-			place^ = {kind = .Shop_Sell, column = 1, row = 1}
-			return
-		}
-		if c >= MAP_SIZE {
-			trade(g, place)
-		}
-		pop_place(g)
 		return
 	}
 	if is_border(c, r) && !shop_door(g, place, c, r) {
 		return
 	}
-	index := spot_at(c, r)
+	index := spot_at(place.kind, c, r)
 	berry, ok := shop_spot(g, place, index)
 	if !ok {
 		place.column, place.row = c, r
@@ -471,11 +591,11 @@ walk_shop :: proc(g: ^Game, place: ^Place, dx, dy: int) {
 	}
 	#partial switch place.kind {
 	case .Shop_Buy:
-		place^ = {kind = .Shop_Buy_Count, column = 1, row = 1, berry = berry}
+		place^ = {kind = .Shop_Buy_Count, column = MAP_SIZE - 3, row = 2, berry = berry}
 	case .Shop_Sell:
-		place^ = {kind = .Shop_Sell_Count, column = 1, row = 1, berry = berry}
+		place^ = {kind = .Shop_Sell_Count, column = MAP_SIZE - 3, row = 2, berry = berry}
 	case .Shop_Buy_Count, .Shop_Sell_Count:
-		place.picked ~= 1 << uint(index)
+		place.picked |= 1 << uint(index)
 	}
 }
 
@@ -483,7 +603,7 @@ trade :: proc(g: ^Game, place: ^Place) {
 	city := player_city(g)
 	p := &g.player
 	count: i32
-	for i in 0 ..< MAX_SPOTS {
+	for i in 0 ..< shop_count(g, place) {
 		count += i32(place.picked >> uint(i) & 1)
 	}
 	berry := place.berry

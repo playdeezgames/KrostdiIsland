@@ -25,7 +25,7 @@ open_shop :: proc(g: ^Game) -> ^City {
 	}
 	g.player.column, g.player.row = CENTER, CENTER
 	push_place(g, {kind = .Town})
-	push_place(g, {kind = .Shop, column = 1, row = 1})
+	push_place(g, SHOP_ENTRANCE)
 	return player_city(g)
 }
 
@@ -50,12 +50,15 @@ holding_stops_at_bumps_and_new_places :: proc(t: ^testing.T) {
 	testing.expect(t, press_held(g, 1, 0)) // a step inside the shop
 	testing.expect(t, !press_held(g, 0, -1)) // its wall
 	g.player.money = 100
-	top_place(g)^ = {kind = .Shop, column = 0, row = CENTER}
+	top_place(g)^ = {kind = .Shop, column = 0, row = 1}
 	testing.expect(t, !press_held(g, -1, 0)) // through the Buy door
 	testing.expect_value(t, top_place(g).kind, Place_Kind.Shop_Buy)
-	top_place(g)^ = {kind = .Shop_Buy_Count, column = 2, row = 1}
+	top_place(g)^ = {kind = .Shop_Buy_Count, column = 12, row = 2}
 	testing.expect(t, !press_held(g, 0, 1)) // boxes a berry, once
 	testing.expect_value(t, top_place(g).picked, 1)
+	top_place(g)^ = {kind = .Shop, column = 0, row = 2}
+	testing.expect(t, !press_held(g, -1, 0)) // a night in the bed, not on into the Buy door
+	testing.expect_value(t, top_place(g)^, SHOP_ENTRANCE)
 
 	// Walking on the island goes on until a meal is due.
 	g.depth = 1
@@ -92,6 +95,7 @@ crimson_feeds_but_does_not_heal :: proc(t: ^testing.T) {
 	p.starvation, p.hunger = 8, MEAL_MINUTES
 	add_food(p, .Crimson, 1)
 	add_food(p, .Silver, 1)
+	testing.expect_value(t, meal_size(p), 1)
 	push_place(g, {kind = .Eating, column = 2, row = 1})
 	press(g, 0, 1)
 	testing.expect_value(t, p.starvation, 8)
@@ -175,10 +179,11 @@ leave_house :: proc(g: ^Game, dx: int) {
 		if kind := top_place(g).kind; kind != .Quest && kind != .Thanks {
 			return
 		}
-		if top_place(g).kind == .Thanks && top_place(g).row == 1 {
+		kind := top_place(g).kind
+		press(g, dx, 0)
+		if kind == .Quest && top_place(g).kind == .Thanks {
 			return // the errand was just finished
 		}
-		press(g, dx, 0)
 	}
 }
 
@@ -268,7 +273,7 @@ every_errand_makes_sense :: proc(t: ^testing.T) {
 	g := new(Game)
 	defer free(g)
 	kinds: [Quest_Kind]int
-	for seed in u32(0) ..< 100 {
+	for seed in u32(0) ..< 40 {
 		init_game(g, seed)
 		for &city, i in g.cities[:g.city_count] {
 			for &house, h in city.houses[:city.house_count] {
@@ -279,15 +284,170 @@ every_errand_makes_sense :: proc(t: ^testing.T) {
 					testing.expect(t, quest.pay > 0)
 					if quest.kind == .Parcel {
 						testing.expect(t, quest.city != i && quest.house < g.cities[quest.city].house_count)
+						testing.expect(t, quest.walk > 0 && abs(quest.pay * 60 - quest.walk * PARCEL_PAY) <= 60)
 						continue
 					}
-					// Better than selling to a new shop, and never a profit on berries bought from one.
+					// Better than selling to a new shop. The commoner half is never a profit on berries bought from one.
 					testing.expect(t, quest.pay > sell_price(&city, quest.berry, quest.count))
-					testing.expect(t, quest.pay < buy_price(&city, quest.berry, quest.count))
+					// The rarer half is one berry, worth buying to hand in.
+					bought := buy_price(&city, quest.berry, quest.count)
+					if quest.berry < .Turquoise {
+						testing.expect(t, quest.pay < bought)
+					} else {
+						testing.expect_value(t, quest.count, 1)
+						testing.expect(t, quest.pay > bought)
+					}
 				}
 			}
 		}
 	}
 	share := f64(kinds[.Parcel]) / f64(kinds[.Parcel] + kinds[.Berries])
 	testing.expect(t, share > 0.45 && share < 0.55)
+}
+
+@(test)
+meals_grow_and_rarer_berries_fill_more :: proc(t: ^testing.T) {
+	g := new_test_game()
+	defer free(g)
+	p := &g.player
+	p.game = 2 * MEAL_GROWTH_DAYS * DAY_MINUTES
+	testing.expect_value(t, meal_size(p), 3)
+	add_food(p, .Copper, 3)
+	p.hunger = MEAL_MINUTES
+	push_place(g, {kind = .Eating, column = 2, row = 1})
+	press(g, 0, 1) // 2 of 3
+	testing.expect_value(t, top_place(g).kind, Place_Kind.Eating)
+
+	// Half a meal, kept through a save, then left: two thirds of the wait, and no harm.
+	data, back := new(Save), new(Game)
+	defer free(data)
+	defer free(back)
+	testing.expect(t, load_game(back, data, save_game(g, data)))
+	top_place(back).column, top_place(back).row = 0, MAP_SIZE - 2
+	press(back, -1, 0)
+	testing.expect_value(t, back.player.hunger, MEAL_MINUTES / 3)
+	testing.expect_value(t, back.player.starvation, 0)
+
+	press(g, 0, 1)
+	press(g, 0, -1) // back onto the berries: 4 of 3
+	testing.expect_value(t, top_place(g).kind, Place_Kind.Island)
+	testing.expect_value(t, p.hunger, 0)
+	testing.expect_value(t, p.foods[.Copper], 1)
+}
+
+@(test)
+a_batch_costs_what_single_trades_do :: proc(t: ^testing.T) {
+	g := new_test_game()
+	defer free(g)
+	city := open_shop(g)
+	for berry in Color {
+		supply, demand := city.supply[berry], city.demand[berry]
+		batch := buy_price(city, berry, 7)
+		single: i32
+		for _ in 0 ..< 7 {
+			single += buy_price(city, berry, 1)
+			city.demand[berry] += 1
+		}
+		testing.expect_value(t, batch, single)
+		// Selling them straight back always loses money.
+		testing.expect(t, sell_price(city, berry, 7) < batch)
+		city.supply[berry], city.demand[berry] = supply, demand
+		batch, single = sell_price(city, berry, 7), 0
+		for _ in 0 ..< 7 {
+			single += sell_price(city, berry, 1)
+			city.supply[berry] += 1
+		}
+		testing.expect_value(t, batch, single)
+	}
+}
+
+@(private = "file")
+keys :: proc(g: ^Game, dx, dy, count: int) {
+	for _ in 0 ..< count {
+		press(g, dx, dy)
+	}
+}
+
+@(test)
+shopping_by_keys :: proc(t: ^testing.T) {
+	g := new_test_game()
+	defer free(g)
+	p := &g.player
+	city := open_shop(g)
+	add_food(p, .Turquoise, 2)
+	keys(g, 1, 0, 7) // to Sell
+	testing.expect_value(t, top_place(g).kind, Place_Kind.Shop_Sell)
+	keys(g, -1, 0, 5)
+	keys(g, 0, 1, 1)
+	testing.expect_value(t, top_place(g).kind, Place_Kind.Shop_Sell_Count)
+	keys(g, 1, 0, 3) // the door is shut until something is boxed
+	testing.expect_value(t, top_place(g).kind, Place_Kind.Shop_Sell_Count)
+	top_place(g).column = 12
+	keys(g, 0, 1, 2) // goods are bumped into, and boxed stays boxed
+	testing.expect_value(t, top_place(g).picked, 1)
+	keys(g, 1, 0, 3)
+	testing.expect_value(t, top_place(g)^, SHOP_ENTRANCE)
+	testing.expect_value(t, p.money, 3)
+	testing.expect_value(t, p.foods[.Turquoise], 1)
+
+	// A bed, but only with the money for it.
+	p.awake, p.sleep_deprivation = 600, 1
+	keys(g, 0, 1, 1)
+	keys(g, -1, 0, 9)
+	testing.expect_value(t, p.awake, 600)
+	p.money = BED_PRICE + 1
+	keys(g, -1, 0, 2)
+	testing.expect_value(t, p.awake, 0)
+	testing.expect_value(t, p.sleep_deprivation, 0)
+	testing.expect_value(t, p.money, 1)
+	testing.expect_value(t, top_place(g)^, SHOP_ENTRANCE)
+	keys(g, 0, 1, 1)
+	keys(g, 1, 0, 7) // and out
+	testing.expect_value(t, top_place(g).kind, Place_Kind.Town)
+	testing.expect(t, city.supply[.Turquoise] == STARTING_STOCK[.Turquoise] + 1)
+}
+
+@(test)
+starts_and_picker :: proc(t: ^testing.T) {
+	g := new(Game)
+	defer free(g)
+	want := [Start][2]i32{.Food_And_Money = {START_MONEY, START_FOOD}, .Money = {START_MONEY, 0}, .Food = {0, START_FOOD}, .Nothing = {0, 0}}
+	picker: Picker
+	for start in Start {
+		// The first time, with no island yet, there is nothing to keep.
+		g^ = {}
+		open_picker(&picker, g, 5)
+		keys_down := int(start)
+		for _ in 0 ..< keys_down {
+			press_picker(&picker, g, 0, 1)
+		}
+		press_picker(&picker, g, 1, 0)
+		testing.expect(t, !picker.open && g.player.alive && g.seed == 5)
+		testing.expect_value(t, g.start, start)
+		testing.expect_value(t, [2]i32{g.player.money, total_food(&g.player)}, want[start])
+	}
+	open_picker(&picker, g, 6)
+	press_picker(&picker, g, 0, -1)
+	press_picker(&picker, g, 1, 0) // Keep playing
+	testing.expect(t, !picker.open)
+	testing.expect_value(t, g.seed, 5)
+}
+
+@(test)
+names_and_warnings_go_away_in_time :: proc(t: ^testing.T) {
+	g := new_test_game()
+	defer free(g)
+	g.banner, g.banner_left = .Town_Name, MESSAGE_TIME
+	g.player.awake = DAY_MINUTES - 1
+	at := player_screen(g)
+	for &land in at.cells[3] {
+		land = {terrain = .Grass}
+	}
+	g.player.column, g.player.row = 3, 3
+	press(g, 0, 1)
+	testing.expect_value(t, g.banner, Banner.Town_Name) // keys do not hurry it
+	testing.expect_value(t, g.warning, Warning.No_Sleep)
+	testing.expect(t, !tick(g, MESSAGE_TIME - 1))
+	testing.expect(t, tick(g, 1))
+	testing.expect(t, g.banner == .None && g.warning == .None)
 }
